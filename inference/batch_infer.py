@@ -5,11 +5,10 @@ import argparse
 import numpy as np
 import torch
 from PIL import Image
-from torchvision import transforms
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from utils import load_config, get_device
+from utils import load_config, get_device, mirror_pad_preprocess, crop_inference_output
 from models.unet import WeakSupUNet
 
 
@@ -50,14 +49,18 @@ def find_defect_centers(mask_np, min_area=3):
     return centers
 
 
-def infer_single(model, image_tensor, device, threshold=0.5):
-    image_tensor = image_tensor.unsqueeze(0).to(device)
+def infer_single(model, img_pil, device, image_size=256, threshold=0.5):
+    img_tensor, crop_info = mirror_pad_preprocess(img_pil, image_size)
+    image_tensor = img_tensor.unsqueeze(0).to(device)
     with torch.no_grad():
         mask, prob, cls_prob, cam_prob = model.infer_full(image_tensor, threshold=threshold)
 
     mask_np = mask.squeeze().cpu().numpy().astype(np.uint8)
     prob_np = prob.squeeze().cpu().numpy()
     cls_prob_val = cls_prob.squeeze().cpu().item()
+
+    mask_np, prob_np = crop_inference_output(mask_np, prob_np, crop_info, target_size=image_size)
+
     pixel_count = int(mask_np.sum())
     h, w = mask_np.shape
     total_area_ratio = pixel_count / (h * w)
@@ -80,11 +83,6 @@ def batch_infer(model, input_dir, output_dir, device, image_size=256, threshold=
     mask_dir = os.path.join(output_dir, "masks")
     os.makedirs(mask_dir, exist_ok=True)
 
-    transform = transforms.Compose([
-        transforms.Resize((image_size, image_size)),
-        transforms.ToTensor(),
-    ])
-
     exts = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
     files = sorted([f for f in os.listdir(input_dir) if f.lower().endswith(exts)])
     if not files:
@@ -95,12 +93,13 @@ def batch_infer(model, input_dir, output_dir, device, image_size=256, threshold=
     for i in range(0, len(files), batch_size):
         batch_files = files[i : i + batch_size]
         batch_tensors = []
-        batch_orig_sizes = []
+        batch_crop_infos = []
 
         for fname in batch_files:
             img = Image.open(os.path.join(input_dir, fname)).convert("L")
-            batch_orig_sizes.append(img.size)
-            batch_tensors.append(transform(img))
+            img_tensor, crop_info = mirror_pad_preprocess(img, image_size)
+            batch_tensors.append(img_tensor)
+            batch_crop_infos.append(crop_info)
 
         tensors = torch.stack(batch_tensors).to(device)
 
@@ -111,6 +110,10 @@ def batch_infer(model, input_dir, output_dir, device, image_size=256, threshold=
             mask_np = masks[j].squeeze().cpu().numpy().astype(np.uint8)
             prob_np = probs[j].squeeze().cpu().numpy()
             cls_p = cls_probs[j].cpu().item()
+
+            mask_np, prob_np = crop_inference_output(
+                mask_np, prob_np, batch_crop_infos[j], target_size=image_size
+            )
 
             pixel_count = int(mask_np.sum())
             h, w = mask_np.shape

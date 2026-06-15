@@ -134,3 +134,59 @@ class AverageMeter:
         self.sum += val * n
         self.count += n
         self.avg = self.sum / self.count if self.count > 0 else 0.0
+
+
+def mirror_pad_preprocess(img, image_size, pad_ratio=0.125):
+    w, h = img.size
+    pad_w = max(1, int(w * pad_ratio))
+    pad_h = max(1, int(h * pad_ratio))
+
+    arr = np.array(img)
+    padded_arr = np.pad(arr, ((pad_h, pad_h), (pad_w, pad_w)), mode="reflect")
+    padded_img = Image.fromarray(padded_arr)
+
+    total_w = w + 2 * pad_w
+    total_h = h + 2 * pad_h
+
+    x_start = int(round(pad_w / total_w * image_size))
+    y_start = int(round(pad_h / total_h * image_size))
+    x_end = int(round((pad_w + w) / total_w * image_size))
+    y_end = int(round((pad_h + h) / total_h * image_size))
+
+    x_start = max(0, x_start)
+    y_start = max(0, y_start)
+    x_end = min(image_size, x_end)
+    y_end = min(image_size, y_end)
+
+    tfm = transforms.Compose([
+        transforms.Resize((image_size, image_size)),
+        transforms.ToTensor(),
+    ])
+    tensor = tfm(padded_img)
+
+    crop_info = {
+        "y_start": y_start, "y_end": y_end,
+        "x_start": x_start, "x_end": x_end,
+    }
+    return tensor, crop_info
+
+
+def crop_inference_output(mask_np, prob_np, crop_info, target_size=None):
+    y_s, y_e = crop_info["y_start"], crop_info["y_end"]
+    x_s, x_e = crop_info["x_start"], crop_info["x_end"]
+
+    cropped_mask = mask_np[y_s:y_e, x_s:x_e]
+    cropped_prob = prob_np[y_s:y_e, x_s:x_e]
+
+    if target_size is not None and (cropped_mask.shape[0] != target_size or cropped_mask.shape[1] != target_size):
+        cropped_mask_img = Image.fromarray(cropped_mask * 255).resize(
+            (target_size, target_size), Image.NEAREST
+        )
+        cropped_mask = (np.array(cropped_mask_img) > 127).astype(np.uint8)
+
+        cropped_prob_img = Image.fromarray((cropped_prob * 255).astype(np.uint8)).resize(
+            (target_size, target_size), Image.BILINEAR
+        )
+        cropped_prob = np.array(cropped_prob_img).astype(np.float32) / 255.0
+
+    return cropped_mask, cropped_prob

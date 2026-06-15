@@ -7,14 +7,13 @@ import tempfile
 import numpy as np
 import torch
 from PIL import Image
-from torchvision import transforms
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from utils import get_device
+from utils import get_device, mirror_pad_preprocess, crop_inference_output
 from models.unet import WeakSupUNet
 
 app = FastAPI(
@@ -25,7 +24,6 @@ app = FastAPI(
 
 model = None
 device = None
-transform = None
 mask_threshold = 0.5
 image_size = 256
 
@@ -46,7 +44,7 @@ class HealthResponse(BaseModel):
 
 
 def load_inference_model(checkpoint_path, threshold=0.5, img_size=256):
-    global model, device, transform, mask_threshold, image_size
+    global model, device, mask_threshold, image_size
 
     device = get_device()
     mask_threshold = threshold
@@ -66,11 +64,6 @@ def load_inference_model(checkpoint_path, threshold=0.5, img_size=256):
     model.load_state_dict(state)
     model.to(device)
     model.eval()
-
-    transform = transforms.Compose([
-        transforms.Resize((image_size, image_size)),
-        transforms.ToTensor(),
-    ])
 
     print(f"Model loaded from {checkpoint_path}, device={device}, threshold={mask_threshold}")
 
@@ -125,13 +118,18 @@ async def predict(file: UploadFile = File(...)):
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid image: {str(e)}")
 
-    img_tensor = transform(img).unsqueeze(0).to(device)
+    img_tensor, crop_info = mirror_pad_preprocess(img, image_size)
+    img_tensor = img_tensor.unsqueeze(0).to(device)
 
     with torch.no_grad():
         mask, prob, cls_prob, _ = model.infer_full(img_tensor, threshold=mask_threshold)
 
     mask_np = mask.squeeze().cpu().numpy().astype(np.uint8)
+    prob_np = prob.squeeze().cpu().numpy()
     cls_p = cls_prob.squeeze().cpu().item()
+
+    mask_np, prob_np = crop_inference_output(mask_np, prob_np, crop_info, target_size=image_size)
+
     pixel_count = int(mask_np.sum())
     h, w = mask_np.shape
     area_ratio = pixel_count / (h * w)
@@ -167,13 +165,18 @@ async def predict_batch(files: list[UploadFile] = File(...)):
             results.append({"filename": file.filename, "error": str(e)})
             continue
 
-        img_tensor = transform(img).unsqueeze(0).to(device)
+        img_tensor, crop_info = mirror_pad_preprocess(img, image_size)
+        img_tensor = img_tensor.unsqueeze(0).to(device)
 
         with torch.no_grad():
             mask, prob, cls_prob, _ = model.infer_full(img_tensor, threshold=mask_threshold)
 
         mask_np = mask.squeeze().cpu().numpy().astype(np.uint8)
+        prob_np = prob.squeeze().cpu().numpy()
         cls_p = cls_prob.squeeze().cpu().item()
+
+        mask_np, prob_np = crop_inference_output(mask_np, prob_np, crop_info, target_size=image_size)
+
         pixel_count = int(mask_np.sum())
         h, w = mask_np.shape
         area_ratio = pixel_count / (h * w)
